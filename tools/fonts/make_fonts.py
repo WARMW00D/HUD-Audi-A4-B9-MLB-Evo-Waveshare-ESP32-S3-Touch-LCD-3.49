@@ -45,6 +45,7 @@ FONTS = [
     # меню настроек: латиница + кириллица (встроенные шрифты LVGL кириллицы не имеют)
     ("hud_font_menu",   20, "range:0x20-0x7E,0x401,0x410-0x44F,0x451", SRC),
     # минималистичный режим: высота цифр в пикселях (dh) -> размер шрифта подбирается по контуру "0"
+    ("hud_font_mstreet", 16, "range:0x20-0x7E,0xA0-0x17F,0x401,0x410-0x44F,0x451", SRC, 2),
     ("hud_font_mspeed", ("dh", 88), "0123456789", OVER_SQ),   # скорость
     ("hud_font_mdist",  ("dh", 34), "0123456789.,", OVER_SQ), # расстояние до манёвра, заданная скорость ACC
     ("hud_font_munit22", 22, "кмч/khpim ", INTER_R),         # «км/ч» рядом со скоростью
@@ -100,11 +101,11 @@ def digit_size(font, dh):
     g.recalcBounds(f["glyf"])
     return round(dh * f["head"].unitsPerEm / (g.yMax - g.yMin))
 
-def gen(name, size, symbols, font):
+def gen(name, size, symbols, font, bpp=4):
     if isinstance(size, tuple): size = digit_size(font, size[1])
     out = os.path.join(SKETCH, name + ".c")
     chars = ["--range", symbols[6:]] if symbols.startswith("range:") else ["--symbols", symbols]
-    subprocess.run(["lv_font_conv", "--font", font, "--size", str(size), "--bpp", "4",
+    subprocess.run(["lv_font_conv", "--font", font, "--size", str(size), "--bpp", str(bpp),
                     "--format", "lvgl"] + chars + ["-o", out,
                     "--force-fast-kern-format", "--no-prefilter"], check=True, shell=(os.name == "nt"))
     s = open(out, encoding="utf-8").read()
@@ -112,7 +113,7 @@ def gen(name, size, symbols, font):
                   "#define LV_LVGL_H_INCLUDE_SIMPLE\n#ifdef LV_LVGL_H_INCLUDE_SIMPLE", 1)
     s = re.sub(r"--font \S*[/\\]([^/\\\s]+\.ttf)", r"--font \1", s)
     s = re.sub(r"-o \S*" + name + r"\.c", "-o " + name + ".c", s)
-    open(out, "w", encoding="utf-8").write(s)
+    open(out, "w", encoding="utf-8").write("\n".join(line.rstrip() for line in s.splitlines()).rstrip() + "\n")
     print("ok", name)
 
 if __name__ == "__main__":
@@ -121,5 +122,5 @@ if __name__ == "__main__":
     todo = [f for f in FONTS if not only or f[0] in only]
     if any(f[3] == TNUM for f in todo): make_tnum()
     if any(f[3] == OVER_SQ for f in todo): make_squeezed()
-    for n, sz, sym, font in todo:
-        gen(n, sz, sym, font)
+    for spec in todo:
+        gen(*spec)

@@ -121,7 +121,9 @@ These are not photos or mock-ups: the HUD screen code (`hud_mockup.c`) is built 
 ![Settings menu, More page](docs/screens/menu_more.png)
 *"More >": language, units, volume, tank, light sensor calibration*
 
-**Minimalist mode** (the "Mode" button in the settings menu): navigation arrow on the left, speed in the centre, ACC / lane-keeping on the right. This is the HUD in the car:
+**Minimalist mode** (the "Mode" button in the settings menu): navigation arrow on the left, speed in the centre, ACC / lane-keeping on the right. During route guidance, the left zone shows the next manoeuvre’s street, the road diagram and the distance. The HUD generates lanes from BAP Lane Guidance (0x18 / 0x3D) in the fixed 100 m view. White arrows mark the recommended paths. The diagram updates when the manoeuvre or lane data changes, and the distance updates independently.
+
+This is the HUD in the car:
 
 ![Minimalist mode in the car: left turn in 2.9 km, speed 79, ACC and Lane Assist, set speed 80](docs/screens/hud_min_car_photo.jpg)
 *Photo from the author's car: turn in 2.9 km, speed 79 km/h, ACC and Lane Assist active, set speed 80*

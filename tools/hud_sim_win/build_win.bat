@@ -51,7 +51,7 @@ if not exist build\lv.rsp (
 rem ---- HUD firmware sources, unchanged ----
 echo [2/3] HUD firmware sources...
 set "OBJS="
-for %%n in (psd_speedlimit cam_alert hud_anim hud_images hud_min_images hud_nav_images hud_sounds hud_font_fuel hud_font_gear hud_font_kmh hud_font_menu hud_font_route hud_font_sign2 hud_font_sign3 hud_font_small hud_font_speed hud_font_mspeed hud_font_mdist hud_font_munit22 hud_font_munit20 hud_font_mcam hud_font_msign2 hud_font_msign3 hud_font_mcdisc2 hud_font_mcdisc3) do (
+for %%n in (psd_speedlimit cam_alert hud_anim hud_images hud_min_images hud_nav_images hud_nav_road hud_sounds hud_font_fuel hud_font_gear hud_font_kmh hud_font_menu hud_font_mstreet hud_font_route hud_font_sign2 hud_font_sign3 hud_font_small hud_font_speed hud_font_mspeed hud_font_mdist hud_font_munit22 hud_font_munit20 hud_font_mcam hud_font_msign2 hud_font_msign3 hud_font_mcdisc2 hud_font_mcdisc3) do (
   %CC% %CF% -w -c %FW%/%%n.c -o build\%%n.o || exit /b 1
   set "OBJS=!OBJS! build/%%n.o"
 )

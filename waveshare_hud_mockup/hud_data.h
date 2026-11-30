@@ -59,6 +59,26 @@ extern "C" {
    LKA_INTERVENE = предупреждение о выходе за линию */
 enum { LKA_OFF = 0, LKA_PASSIVE = 1, LKA_ACTIVE = 2, LKA_INTERVENE = 3 };
 
+enum { HUD_NAV_MAX_LANES = 16, HUD_NAV_COURSES = 7, HUD_NAV_NO_COURSE = 255 };
+
+typedef struct {
+    uint8_t directions;     /* прямо, три левых, три правых курса */
+    uint8_t primary;
+    uint8_t recommended;
+    uint8_t hidden;
+    uint8_t course_count;
+    uint8_t order[HUD_NAV_COURSES];
+} HudNavLane;
+
+static inline uint8_t hud_nav_course(uint8_t raw)
+{
+    if (raw == 255) return HUD_NAV_NO_COURSE;
+    int angle = raw <= 127 ? raw : (int)raw - 256;
+    int magnitude = angle < 0 ? -angle : angle;
+    if (magnitude <= 12) return 0;
+    return (magnitude <= 46 ? 1 : magnitude <= 90 ? 2 : 3) + (angle < 0 ? 3 : 0);
+}
+
 typedef struct {
     uint16_t speed_kmh;      /* Kombi_01.KBI_V_Digital                  */
     uint16_t acc_set_raw;    /* ACC_12.ACC_Wunschgeschw_02, ×0.32 км/ч  */
@@ -137,6 +157,10 @@ typedef struct {
     uint8_t  dest_unit;
     uint8_t  tte_type;       /* 0 время в пути, 1 время прибытия        */
     uint8_t  tte_h, tte_min; /* BAP 0x16                                */
+
+    char     nav_next_street[128];  /* BAP 0x14 TurnToInfo, первое поле */
+    uint8_t  nav_lane_count;
+    HudNavLane nav_lanes[HUD_NAV_MAX_LANES];
 
     uint32_t valid;          /* V_*                                     */
     bool     link_up;        /* BLE-связь со сниффером                  */

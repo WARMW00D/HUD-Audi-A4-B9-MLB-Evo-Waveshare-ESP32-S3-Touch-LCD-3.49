@@ -46,6 +46,7 @@ static const uint32_t s_timeout[S_COUNT] = {
 };
 
 static HudData      s_data;
+static uint32_t     s_nav_lanes_at;
 static uint32_t     s_last[S_COUNT];     /* 0 = никогда / сброшено */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -82,6 +83,7 @@ void hud_data_snapshot(HudData *out)
        разность уходит в 0xFFFFxxxx и поле на один тик гаснет. */
     uint32_t now = hud_now_ms();
     *out = s_data;
+    if (now - s_nav_lanes_at >= TO_NAV) out->nav_lane_count = 0;
     uint32_t v = 0;
     for (int i = 0; i < S_COUNT; i++)
         if (s_last[i] && (int32_t)(now - s_last[i]) < (int32_t)s_timeout[i]) v |= (1u << i);
@@ -267,17 +269,104 @@ bool hud_clock_now(HudClock *c)
 
 /* ---------- BAP Navigation_SD ---------- */
 #define BAP_LSG_NAV   0x32
-#define BAP_BUF_SIZE  256
+#define BAP_BUF_SIZE  423  /* 0x3D: 7 байт + до 16 индексированных записей по 26 байт */
+#define BAP_LANE_V1   0x18
+#define BAP_LANE_V2   0x3D
+#define BAP_LANE_TIMEOUT 1000
 
 typedef struct {
     bool     busy;
     uint16_t hdr;
     uint16_t need, len;
     uint8_t  seq;
+    uint32_t last_ms;
     uint8_t  buf[BAP_BUF_SIZE];
 } BapAsm;
 
 static BapAsm s_bap[3][4];   /* [0x17333210 / 0x17333211 / 0x17330F10][канал] */
+
+static bool bap_lane_header(uint16_t hdr)
+{
+    uint8_t fct = hdr & 0x3F;
+    return ((hdr >> 6) & 0x3F) == BAP_LSG_NAV && (fct == BAP_LANE_V1 || fct == BAP_LANE_V2);
+}
+
+/* Вызовы под s_mux. Начатые до сброса массивы относятся к старому маршруту. */
+static void clear_route_lanes(void)
+{
+    s_data.nav_lane_count = 0;
+    for (int id = 0; id < 2; ++id)
+        for (int ch = 0; ch < 4; ++ch)
+            if (bap_lane_header(s_bap[id][ch].hdr)) s_bap[id][ch].busy = false;
+}
+
+static void add_lane_course(HudNavLane *lane, uint8_t course)
+{
+    if (course == HUD_NAV_NO_COURSE || (lane->directions & (1u << course))) return;
+    lane->directions |= 1u << course;
+    lane->order[lane->course_count++] = course;
+}
+
+/* Lane Guidance / Lane Guidance V2, раскладка из HUD P4 2.9.3. */
+static void bap_lane_message(uint16_t hdr, const uint8_t *p, uint16_t n)
+{
+    uint8_t opcode = (hdr >> 12) & 7;
+    if ((opcode == 3 && n && p[0] == 0) || (opcode == 4 && n >= 2 && p[1] == 0)) {
+        clear_route_lanes();
+        return;
+    }
+    if (opcode == 3 && n && p[0] == 1 && s_data.nav_lane_count) {
+        uint32_t now = hud_now_ms();
+        if (now - s_nav_lanes_at < TO_NAV) s_nav_lanes_at = now;
+    }
+    if (opcode != 4 || n < 2 || p[1] != 1) return;
+
+    const bool v2 = (hdr & 0x3F) == BAP_LANE_V2;
+    unsigned i = v2 ? 7 : 5;
+    if (n < i) return;
+    unsigned count = p[i - 1];
+    bool indexed = v2 && p[4] == 0x40;
+    if (!count || count > (v2 ? HUD_NAV_MAX_LANES : 8)) return;
+    if (v2 ? ((p[4] != 0 && !indexed) || p[5]) : (p[2] || p[3])) return;
+
+    HudNavLane lanes[HUD_NAV_MAX_LANES] = {0};
+    for (unsigned k = 0; k < count; ++k) {
+        if (indexed && (i >= n || p[i++] != k)) return;
+        if (i + (v2 ? 5 : 2) > n) return;
+        if (v2 && p[i++] > 2) return;  /* focus */
+        HudNavLane *lane = &lanes[k];
+        lane->primary = hud_nav_course(p[i++]);
+        uint8_t extra = v2 ? hud_nav_course(p[i++]) : HUD_NAV_NO_COURSE;
+        uint8_t guidance = v2 ? p[i++] : 0;
+        unsigned extras = p[i++];
+        if (extras > 16 || i + extras + (v2 ? 4 : 3) > n) return;
+        add_lane_course(lane, lane->primary);
+        add_lane_course(lane, extra);
+        for (unsigned j = 0; j < extras; ++j) add_lane_course(lane, hud_nav_course(p[i++]));
+        lane->hidden = p[i] == (v2 ? 0x17 : 0x19);
+        if (!v2) guidance = p[i + 2] & 15;
+        lane->recommended = (guidance & 15) == 1 || (guidance & 15) == 2 ||
+                            (guidance >> 4) == 1 || (guidance >> 4) == 2;
+        i += v2 ? 4 : 3;
+    }
+    if (i != n) return;
+    memcpy(s_data.nav_lanes, lanes, count * sizeof lanes[0]);
+    s_data.nav_lane_count = count;
+    s_nav_lanes_at = hud_now_ms();
+}
+
+static void bap_next_street(const uint8_t *p, uint16_t n)
+{
+    if (!n || p[0] >= n) return;
+    unsigned size = *p++;
+    unsigned used = 0;
+    char *street = s_data.nav_next_street;
+    while (used < size && used < sizeof s_data.nav_next_street - 1 && p[used]) ++used;
+    /* При усечении не оставляем начало неполного UTF-8 символа. */
+    while (used && used < size && (p[used] & 0xC0) == 0x80) --used;
+    for (unsigned i = 0; i < used; ++i) street[i] = p[i] < 0x20 ? ' ' : p[i];
+    street[used] = 0;
+}
 
 /* ---------- BAP_BC: бортовой компьютер приборки (LSG 0x0F) ----------
    Каталога функций нет — раскладка по поездкам 0006/0010 (сверено с одометром,
@@ -349,7 +438,14 @@ static void bap_message(uint16_t hdr, const uint8_t *p, uint16_t n)
     taskENTER_CRITICAL(&s_mux);
     switch (fct) {
     case 0x11: /* RG_Status */
-        if (n >= 1) { s_data.rg_active = p[0]; touch(S_MAN); }
+        if (n >= 1) {
+            s_data.rg_active = p[0];
+            if (p[0] != 1) {
+                clear_route_lanes();
+                s_data.nav_next_street[0] = 0;
+            }
+            touch(S_MAN);
+        }
         break;
     case 0x12: /* DistanceToNextManeuver */
         if (n >= 8) {
@@ -360,11 +456,15 @@ static void bap_message(uint16_t hdr, const uint8_t *p, uint16_t n)
                 touch(S_MDIST);
             } else {
                 s_last[S_MDIST] = 0;
+                clear_route_lanes();
 #if HUD_LOG_BAP
                 BAP_LOG_DROP(0x12, p, n);
 #endif
             }
         }
+        break;
+    case 0x14: /* TurnToInfo: улица следующего манёвра */
+        if (opcode == 4) bap_next_street(p, n);
         break;
     case 0x15: /* DistanceToDestination */
         if (n >= 6) {
@@ -394,14 +494,18 @@ static void bap_message(uint16_t hdr, const uint8_t *p, uint16_t n)
         break;
     case 0x17: /* ManeuverDescriptor — только Maneuver_1 */
         if (n >= 2) {
+            if (p[0] == 0x09 || p[0] == 0x0A) {
+                clear_route_lanes();
+                s_data.nav_next_street[0] = 0;
+            }
             s_data.man_main = p[0];
             s_data.man_dir  = p[1];
             s_data.man_z    = n >= 3 ? p[2] : 0;
             uint8_t cnt = n >= 4 ? p[3] : 0;
-            if (cnt > n - 4) cnt = (uint8_t)(n - 4);
+            if (n >= 4 && cnt > n - 4) cnt = (uint8_t)(n - 4);
             s_data.man_side_n = cnt;
             memset(s_data.man_side, 0, sizeof s_data.man_side);
-            memcpy(s_data.man_side, p + 4, cnt < 8 ? cnt : 8);
+            if (cnt) memcpy(s_data.man_side, p + 4, cnt < 8 ? cnt : 8);
             /* Maneuver_2: сразу за первым (4 байта + его боковые улицы) */
             {
                 uint16_t off = (uint16_t)(4 + (n >= 4 ? p[3] : 0));
@@ -425,38 +529,63 @@ static void bap_frame(int idx, const uint8_t *d, uint8_t dlc)
     if (dlc < 2) return;
 
     if (!(d[0] & 0x80)) {                               /* одиночный */
-        bap_message(((uint16_t)d[0] << 8) | d[1], d + 2, dlc - 2);
+        uint16_t hdr = ((uint16_t)d[0] << 8) | d[1];
+        if (bap_lane_header(hdr)) {
+            taskENTER_CRITICAL(&s_mux);
+            bap_lane_message(hdr, d + 2, dlc - 2);
+            taskEXIT_CRITICAL(&s_mux);
+        } else {
+            bap_message(hdr, d + 2, dlc - 2);
+        }
         return;
     }
 
+    /* Сборка и публикация полос под одним мьютексом со сбросом маршрута.
+       Остальной BAP обрабатывается после выхода (включая диагностический вывод). */
+    uint8_t payload[256];
+    uint16_t hdr = 0, length = 0;
+    taskENTER_CRITICAL(&s_mux);
     BapAsm *a = &s_bap[idx][(d[0] >> 4) & 3];
+    uint32_t now = hud_now_ms();
 
     if (!(d[0] & 0x40)) {                               /* старт 10cc LLLL */
-        if (dlc < 4) { a->busy = false; return; }
-        a->need = ((uint16_t)(d[0] & 0x0F) << 8) | d[1];
-        a->hdr  = ((uint16_t)d[2] << 8) | d[3];
-        a->len  = 0;
-        a->seq  = 0;
-        a->busy = a->need > 0;
-        uint16_t c = dlc - 4;
-        if (c > a->need) c = a->need;
-        if (a->need <= BAP_BUF_SIZE) memcpy(a->buf, d + 4, c);
-        a->len = c;
+        a->busy = false;
+        if (dlc >= 4) {
+            a->need = ((uint16_t)(d[0] & 0x0F) << 8) | d[1];
+            a->hdr = ((uint16_t)d[2] << 8) | d[3];
+            a->len = a->seq = 0;
+            a->busy = a->need > 0 && a->need <= (bap_lane_header(a->hdr) ? BAP_BUF_SIZE : sizeof payload);
+            d += 4;
+            dlc -= 4;
+        }
     } else {                                            /* продолжение 11cc SSSS */
-        if (!a->busy) return;
-        if ((d[0] & 0x0F) != (a->seq & 0x0F)) { a->busy = false; return; }
+        if ((d[0] & 0x0F) != (a->seq & 0x0F) ||
+            (bap_lane_header(a->hdr) && now - a->last_ms > BAP_LANE_TIMEOUT)) a->busy = false;
         a->seq++;
-        uint16_t c = dlc - 1;
-        if (a->len + c > a->need) c = a->need - a->len;
-        if (a->need <= BAP_BUF_SIZE) memcpy(a->buf + a->len, d + 1, c);
-        a->len += c;
+        d++;
+        dlc--;
     }
 
-    if (a->busy && a->len >= a->need) {
-        a->busy = false;
-        if (a->need <= BAP_BUF_SIZE)         /* длинные (TurnToInfo и т.п.) пропускаем */
-            bap_message(a->hdr, a->buf, a->need);
+    if (a->busy) {
+        uint16_t space = a->need - a->len;
+        uint16_t take = dlc < space ? dlc : space;
+        memcpy(a->buf + a->len, d, take);
+        a->len += take;
+        a->last_ms = now;
+        if (a->len == a->need) {
+            a->busy = false;
+            if (bap_lane_header(a->hdr)) {
+                bap_lane_message(a->hdr, a->buf, a->need);
+            } else {
+                hdr = a->hdr;
+                length = a->need;
+                memcpy(payload, a->buf, length);
+            }
+        }
     }
+    taskEXIT_CRITICAL(&s_mux);
+
+    if (length) bap_message(hdr, payload, length);
 }
 
 /* Для генератора (HUD_SRC_FAKE): прямая установка дверей */

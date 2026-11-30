@@ -40,6 +40,7 @@
 #include "vze_table.h"
 #include "hud_images.h"
 #include "hud_nav_images.h"
+#include "hud_nav_road.h"
 #include "hud_anim.h"
 #include "hud_sound.h"
 #include "hud_light.h"
@@ -696,6 +697,7 @@ static void update_brightness(const HudData *d, uint32_t now)
    Размеры шрифтов: tools/fonts/make_fonts.py (Overpass Medium, сжатие по ширине 0.90, цифры скорости 88 px).
    Данные те же, что у полного режима: контекст MinCtx заполняется в hud_update_cb.
    ========================================================================== */
+LV_FONT_DECLARE(hud_font_mstreet);  /* улица следующего манёвра */
 LV_FONT_DECLARE(hud_font_mspeed);   /* скорость: Overpass Medium, цифры 88 px, сжато по ширине      */
 LV_FONT_DECLARE(hud_font_mdist);    /* расстояние до манёвра, заданная скорость ACC: цифры 34 px    */
 LV_FONT_DECLARE(hud_font_munit22);  /* «км/ч» рядом со скоростью                                    */
@@ -711,6 +713,7 @@ LV_FONT_DECLARE(hud_font_mcdisc3);  /*   3 цифры                           
 #define MN_RZ_CX    540      /* ось правой зоны 440..640             */
 #define MN_ARROW_X  6        /* кадр стрелки 192x130: по центру левой зоны */
 #define MN_ARROW_Y  2
+#define MN_ROAD_Y   22
 #define MN_DIST_BASE 168     /* базовая линия расстояния и заданной скорости ACC */
 #define MN_SPD_BASE  98      /* базовая линия скорости               */
 #define MN_SIGN_D    56      /* знак / камера                        */
@@ -727,7 +730,7 @@ LV_FONT_DECLARE(hud_font_mcdisc3);  /*   3 цифры                           
 #define MN_UNIT_SMALL  0xc8c8c8
 
 static lv_obj_t *mn_box;
-static lv_obj_t *mn_arrow, *mn_dist_num, *mn_dist_unit, *mn_calc;
+static lv_obj_t *mn_arrow, *mn_street, *mn_dist_num, *mn_dist_unit, *mn_calc;
 static lv_obj_t *mn_spd, *mn_spd_unit, *mn_spd_ol[8];   /* mn_spd_ol — красная обводка цифр скорости при превышении */
 static lv_obj_t *mn_sign, *mn_sign_lbl, *mn_sign_end, *mn_sign_car_l, *mn_sign_car_r;
 static lv_obj_t *mn_cam_sq, *mn_cam_disc, *mn_cam_lbl, *mn_cam_eye, *mn_cam_dist;
@@ -856,7 +859,13 @@ static void mn_build(lv_obj_t *scr)
     /* слева */
     mn_arrow = lv_img_create(mn_box);
     lv_img_set_src(mn_arrow, nav_big.turn[0].img);
+    lv_obj_set_pos(mn_arrow, MN_ARROW_X + nav_big.turn[0].x, MN_ARROW_Y + nav_big.turn[0].y);
     lv_obj_add_flag(mn_arrow, LV_OBJ_FLAG_HIDDEN);
+    mn_street = mn_label(mn_box, &hud_font_mstreet, 0xe1e8eb);
+    lv_label_set_long_mode(mn_street, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_text_align(mn_street, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_width(mn_street, NAV_AREA_W);
+    lv_obj_set_pos(mn_street, MN_ARROW_X, 1);
     mn_dist_num  = mn_label(mn_box, &hud_font_mdist, 0xffffff);
     mn_dist_unit = mn_label(mn_box, &hud_font_munit20, MN_UNIT_SMALL);
     mn_calc      = mn_label(mn_box, &hud_font_mdist, C_GRAY);
@@ -940,13 +949,23 @@ static void mn_update(const HudData *d, uint32_t now, const MinCtx *c)
 
     /* ---- левая зона: стрелка и расстояние ---- */
     {
-        static const NavImg *last = NULL;
-        bool show = c->nav && c->ni != NULL;
-        if (show && c->ni != last) {
-            lv_img_set_src(mn_arrow, c->ni->img);
-            lv_obj_set_pos(mn_arrow, MN_ARROW_X + c->ni->x, MN_ARROW_Y + c->ni->y);
+        bool changed = false;
+        const lv_img_dsc_t *rendered = c->nav ? hud_nav_road(d, &changed) : NULL;
+        if (c->nav && !rendered)
+            rendered = hud_nav_compact_icon(c->ni, &changed);
+        const lv_img_dsc_t *src = rendered ? rendered : c->ni ? c->ni->img : NULL;
+        bool show = c->nav && src;
+        bool street = show && rendered && d->nav_next_street[0];
+        vis(mn_street, street);
+        if (street) set_text(mn_street, d->nav_next_street);
+
+        if (show && lv_img_get_src(mn_arrow) != src) {
+            lv_img_set_src(mn_arrow, src);
+            lv_obj_set_pos(mn_arrow, rendered ? MN_ARROW_X : MN_ARROW_X + c->ni->x,
+                                     rendered ? MN_ROAD_Y : MN_ARROW_Y + c->ni->y);
+        } else if (show && changed) {
+            lv_obj_invalidate(mn_arrow);
         }
-        last = c->ni;
         vis(mn_arrow, show);
         bool dv = show && (d->valid & V_MDIST);
         if (dv) {
